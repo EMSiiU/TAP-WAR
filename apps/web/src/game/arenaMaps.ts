@@ -32,6 +32,8 @@ export type PublicRoomSummary = {
   gameMode: GameMode
   clients: number
   maxClients: number
+  spectators?: number
+  isFull?: boolean
   phase: 'waiting' | 'playing' | 'finished'
   hostName: string
 }
@@ -47,6 +49,12 @@ export type RoomJoinRequest =
     }
   | {
       mode: 'join'
+      code: string
+      spectator?: boolean
+    }
+  | {
+      mode: 'reconnect'
+      token: string
       code: string
     }
 

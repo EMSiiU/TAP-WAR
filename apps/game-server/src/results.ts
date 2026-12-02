@@ -113,6 +113,15 @@ export function resolveResults(
 
 type Journal = { id: string; startedAt: string; players?: Participant[]; result?: MatchResult }
 export type SaveState = 'saving' | 'saved' | 'pending' | 'failed'
+export type ResultStoreStatus = {
+  configured: boolean
+  pendingCount: number
+  busyCount: number
+  pendingMatchIds: string[]
+  lastSuccessAt: string | null
+  lastErrorAt: string | null
+  lastErrorMessage: string | null
+}
 // One process owns this directory. JSON is written before calling Supabase so
 // a lost response or restart can safely retry the same immutable match UUID.
 export class ResultStore {
@@ -121,6 +130,9 @@ export class ResultStore {
   private pending = new Map<string, { journal: Journal; notify?: (state: SaveState) => void }>()
   private busy = new Set<string>()
   private timer?: ReturnType<typeof setInterval>
+  private lastSuccessAt: string | null = null
+  private lastErrorAt: string | null = null
+  private lastErrorMessage: string | null = null
   constructor(directory: string, send: (result: MatchResult) => Promise<void>) {
     this.directory = resolve(directory)
     this.send = send
@@ -172,7 +184,9 @@ export class ResultStore {
     try {
       try {
         await this.write(entry.journal)
-      } catch {
+      } catch (err) {
+        this.lastErrorAt = new Date().toISOString()
+        this.lastErrorMessage = err instanceof Error ? err.message : 'Error escribiendo resultado en disco'
         entry.notify?.('failed')
         return
       }
@@ -181,8 +195,11 @@ export class ResultStore {
       // A leftover file is harmless: the RPC is idempotent.
       await unlink(join(this.directory, `${id}.json`))
       this.pending.delete(id)
+      this.lastSuccessAt = new Date().toISOString()
       entry.notify?.('saved')
-    } catch {
+    } catch (err) {
+      this.lastErrorAt = new Date().toISOString()
+      this.lastErrorMessage = err instanceof Error ? err.message : 'Error enviando resultado a Supabase'
       entry.notify?.('pending')
     } finally {
       this.busy.delete(id)
@@ -190,6 +207,17 @@ export class ResultStore {
   }
   async retry() {
     await Promise.all([...this.pending.keys()].map((id) => this.flush(id)))
+  }
+  getStatus(): ResultStoreStatus {
+    return {
+      configured: true,
+      pendingCount: this.pending.size,
+      busyCount: this.busy.size,
+      pendingMatchIds: [...this.pending.keys()],
+      lastSuccessAt: this.lastSuccessAt,
+      lastErrorAt: this.lastErrorAt,
+      lastErrorMessage: this.lastErrorMessage,
+    }
   }
   close() {
     if (this.timer) clearInterval(this.timer)
@@ -201,6 +229,26 @@ export function getResultStore() {
   if (!store)
     throw new Error('Configura SUPABASE_SECRET_KEY en el servidor para iniciar partidas clasificadas.')
   return store
+}
+export function getResultStoreStatus(): ResultStoreStatus {
+  if (!store) {
+    return {
+      configured: false,
+      pendingCount: 0,
+      busyCount: 0,
+      pendingMatchIds: [],
+      lastSuccessAt: null,
+      lastErrorAt: null,
+      lastErrorMessage: null,
+    }
+  }
+  return store.getStatus()
+}
+export async function retryPendingResults(): Promise<ResultStoreStatus> {
+  if (store) {
+    await store.retry()
+  }
+  return getResultStoreStatus()
 }
 export async function initializeResults() {
   const key = process.env.SUPABASE_SECRET_KEY

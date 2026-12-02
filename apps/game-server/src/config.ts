@@ -7,6 +7,9 @@ export type ServerConfig = {
   trustProxy: boolean
   staticDir: string
   corsOrigins: string[]
+  adminUserIds: string[]
+  adminUsernames: string[]
+  storageCleanupIntervalHours: number
 }
 
 export type HttpServerLike = {
@@ -57,6 +60,31 @@ function parseCorsOrigins(rawOrigins: string | undefined, isProduction: boolean)
   return normalized
 }
 
+const ADMIN_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ADMIN_USERNAME_PATTERN = /^[a-z0-9_]{3,20}$/
+
+function parseAdminList(rawList: string | undefined, pattern: RegExp): string[] {
+  const trimmed = rawList?.trim() ?? ''
+  if (!trimmed) return []
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const part of trimmed.split(',')) {
+    const entry = part.trim().toLowerCase()
+    if (!entry || !pattern.test(entry) || seen.has(entry)) continue
+    seen.add(entry)
+    result.push(entry)
+  }
+  return result
+}
+
+function parseNonNegativeInt(raw: string | undefined, max: number, fallback: number): number {
+  const trimmed = raw?.trim() ?? ''
+  if (!trimmed || !/^\d+$/.test(trimmed)) return fallback
+  const n = Number(trimmed)
+  if (!Number.isSafeInteger(n) || n < 0 || n > max) return fallback
+  return n
+}
+
 export function parseServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const isProduction = env.NODE_ENV === 'production'
   const trustProxyRaw = env.TRUST_PROXY?.trim().toLowerCase() ?? ''
@@ -67,6 +95,9 @@ export function parseServerConfig(env: NodeJS.ProcessEnv = process.env): ServerC
     trustProxy: trustProxyRaw === 'true' || trustProxyRaw === '1',
     staticDir: env.STATIC_DIR?.trim() || '',
     corsOrigins: parseCorsOrigins(env.CORS_ORIGINS, isProduction),
+    adminUserIds: parseAdminList(env.ADMIN_USER_IDS, ADMIN_UUID_PATTERN),
+    adminUsernames: parseAdminList(env.ADMIN_USERNAMES, ADMIN_USERNAME_PATTERN),
+    storageCleanupIntervalHours: parseNonNegativeInt(env.STORAGE_CLEANUP_INTERVAL_HOURS, 168, 0),
   }
 }
 
@@ -233,6 +264,7 @@ export function wrapHttpServer(
     trustProxy: boolean
     matchmakeRateLimiter: (key: string) => boolean
     apiRateLimiter?: (key: string) => boolean
+    onRateLimitBlocked?: (bucket: 'matchmake' | 'api', ip: string, path: string) => void
   },
 ): void {
   const existingListeners = httpServer.listeners('request')
@@ -279,6 +311,7 @@ export function wrapHttpServer(
     if (normalizedPath === '/matchmake' || normalizedPath.startsWith('/matchmake/')) {
       const ip = extractClientIp(req, options.trustProxy)
       if (!options.matchmakeRateLimiter(ip)) {
+        options.onRateLimitBlocked?.('matchmake', ip, normalizedPath)
         res.writeHead(429, {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
@@ -292,6 +325,7 @@ export function wrapHttpServer(
     ) {
       const ip = extractClientIp(req, options.trustProxy)
       if (!options.apiRateLimiter(ip)) {
+        options.onRateLimitBlocked?.('api', ip, normalizedPath)
         res.writeHead(429, {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',

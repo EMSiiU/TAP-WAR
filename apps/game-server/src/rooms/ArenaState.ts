@@ -49,6 +49,7 @@ export class Player extends Schema {
     @type('uint16') kills = 0
     @type('uint16') deaths = 0
     @type('boolean') isDead = false
+    @type('boolean') isDisconnected = false
     @type('boolean') isBot = false
     @type('boolean') hasCustomEmote = false
     @type('string') emote = ''
@@ -111,6 +112,7 @@ export class ArenaState extends Schema {
     @type('string') gameMode: GameMode = 'ffa'
     @type('string') mapSize: MapSize = 'small'
     @type('uint8') maxPlayers = 4
+    @type('uint8') spectatorCount = 0
     @type('boolean') isPrivate = false
     @type('string') hostId = ''
     @type('string') notice = ''

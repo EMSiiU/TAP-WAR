@@ -8,6 +8,8 @@ import LiveScoreboard from './game/LiveScoreboard'
 import CustomEmotePicker from './auth/CustomEmotePicker'
 import { isSafeCustomEmoteDataUrl } from './auth/customEmote'
 import Rankings from './rankings/Rankings'
+import AdminPanel from './admin/AdminPanel'
+import { checkAdminAccess } from './admin/adminApi'
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { Client, ErrorCode, MatchMakeError, ServerError } from '@colyseus/sdk'
 import './App.css'
@@ -67,9 +69,16 @@ import type {
   PlayerSkin,
   PlayerState,
   PowerUpState,
+  SpectatorUiState,
   TeamColor,
   WeaponType,
 } from './game/ArenaScene'
+import { NetworkQualityTracker, type NetworkQualitySnapshot } from './game/netQuality'
+import {
+  clearReconnectionSession,
+  loadReconnectionSession,
+  saveReconnectionSession,
+} from './game/reconnection'
 import {
   areHudSnapshotsEqual,
   createInitialHudSnapshot,
@@ -84,6 +93,7 @@ type ArenaState = {
   environment: MapEnvironment
   gameMode: GameMode
   maxPlayers: number
+  spectatorCount?: number
   isPrivate: boolean
   hostId: string
   notice: string
@@ -144,6 +154,7 @@ const GAME_SERVER_URL = resolveGameServerUrl(
 const client = new Client(GAME_SERVER_URL)
 
 function ArenaSession({
+  accountId,
   playerName,
   playerSkin,
   playerWeapon,
@@ -159,6 +170,7 @@ function ArenaSession({
   onSignOut,
   onEnd,
 }: {
+  accountId: string
   playerName: string
   playerSkin: PlayerSkin
   playerWeapon: WeaponType
@@ -174,6 +186,7 @@ function ArenaSession({
   onSignOut: () => void
   onEnd: (message: string) => void
 }) {
+  const isSpectator = roomRequest.mode === 'join' && Boolean(roomRequest.spectator)
   const [hud, setHud] = useState<ArenaHudSnapshot>(() => createInitialHudSnapshot(roomRequest))
   const hudRef = useRef<ArenaHudSnapshot | null>(null)
   const worldStateRef = useRef<ArenaWorldSnapshot>({
@@ -209,6 +222,23 @@ function ArenaSession({
   const startRef = useRef<(() => void) | null>(null)
   const [resumeSignal, setResumeSignal] = useState(0)
   const [status, setStatus] = useState('Conectando…')
+  const [reconnecting, setReconnecting] = useState(false)
+  const [netQuality, setNetQuality] = useState<NetworkQualitySnapshot>({
+    rttMs: null,
+    jitterMs: 0,
+    packetLossPct: 0,
+    quality: 'offline',
+    hasPacketLossWarning: false,
+  })
+  const spectatorControlRef = useRef<{
+    cycleTarget: (delta: -1 | 1) => void
+    toggleCameraMode: () => void
+  } | null>(null)
+  const [spectatorUi, setSpectatorUi] = useState<SpectatorUiState>({
+    cameraMode: 'follow',
+    targetId: null,
+    targetName: '',
+  })
   const [stateReady, setStateReady] = useState(false)
   const [controls, setControls] = useState<ArenaControls | null>(null)
   const rematchRef = useRef<(() => void) | null>(null)
@@ -280,18 +310,64 @@ function ArenaSession({
                 isPrivate: roomRequest.isPrivate,
                 roomName: roomRequest.roomName,
               })
-            : await client.joinById<ArenaState>(roomRequest.code, {
-                accessToken: session.access_token,
-                skin: playerSkin,
-                weapon: playerWeapon,
-              })
+            : roomRequest.mode === 'reconnect'
+              ? await client.reconnect<ArenaState>(roomRequest.token)
+              : await client.joinById<ArenaState>(roomRequest.code, {
+                  accessToken: session.access_token,
+                  skin: playerSkin,
+                  weapon: playerWeapon,
+                  spectator: Boolean(roomRequest.spectator),
+                })
 
-        joined.reconnection.enabled = false
+        const allowAutoReconnect =
+          !isSpectator && !(roomRequest.mode === 'create' && roomRequest.gameMode === 'practice')
+        if (allowAutoReconnect) {
+          joined.reconnection.enabled = true
+          joined.reconnection.maxRetries = 12
+          joined.reconnection.minDelay = 800
+          joined.reconnection.maxDelay = 3000
+          joined.reconnection.minUptime = 0
+        } else {
+          joined.reconnection.enabled = false
+        }
 
         if (!active) {
+          clearReconnectionSession()
           await joined.leave()
           return
         }
+
+        const persistReconnectToken = (code?: string) => {
+          if (!allowAutoReconnect || !joined.reconnectionToken) return
+          const roomCode = code || joined.state?.roomCode || joined.roomId
+          if (!roomCode) return
+          saveReconnectionSession({
+            token: joined.reconnectionToken,
+            roomCode,
+            accountId,
+            savedAt: Date.now(),
+          })
+        }
+        persistReconnectToken()
+
+        const netTracker = new NetworkQualityTracker({ windowSize: 10, timeoutMs: 4000 })
+        let pingSeq = 0
+        joined.onMessage<{ seq?: unknown }>('net_pong', (payload) => {
+          if (!active || !payload || typeof payload.seq !== 'number') return
+          netTracker.recordPongReceived(payload.seq, performance.now())
+          setNetQuality(netTracker.getSnapshot(performance.now(), joined.connection.isOpen))
+        })
+        const sendPing = () => {
+          if (!active) return
+          if (joined.connection.isOpen) {
+            const seq = ++pingSeq
+            netTracker.recordPingSent(seq, performance.now())
+            joined.send('net_ping', { seq })
+          }
+          setNetQuality(netTracker.getSnapshot(performance.now(), joined.connection.isOpen))
+        }
+        sendPing()
+        const pingTimer = window.setInterval(sendPing, 2000)
 
         const {
           data: { subscription },
@@ -301,7 +377,9 @@ function ArenaSession({
           }
         })
         disconnect = () => {
+          window.clearInterval(pingTimer)
           subscription.unsubscribe()
+          clearReconnectionSession()
           void joined.leave()
         }
         startRef.current = () => {
@@ -388,6 +466,12 @@ function ArenaSession({
             setHud(nextHud)
           }
 
+          if (nextHud.matchMeta.phase === 'finished') {
+            clearReconnectionSession()
+          } else {
+            persistReconnectToken(nextHud.matchMeta.roomCode)
+          }
+
           if (!markedReady) {
             markedReady = true
             setStateReady(true)
@@ -396,12 +480,38 @@ function ArenaSession({
 
         setStateReady(false)
         joined.onStateChange(syncState)
+        joined.onDrop(() => {
+          if (!active) return
+          touchInputRef.current = neutralTouchInput()
+          setReconnecting(true)
+          setStatus('Reconectando…')
+          setNetQuality(netTracker.getSnapshot(performance.now(), false))
+        })
+        joined.onReconnect(() => {
+          if (!active) return
+          setReconnecting(false)
+          setStatus('Conectado')
+          persistReconnectToken()
+          setNetQuality(netTracker.getSnapshot(performance.now(), true))
+          if (supabase) {
+            void supabase.auth.getSession().then(({ data }) => {
+              if (data.session?.access_token && joined.connection.isOpen) {
+                joined.send('auth_refresh', { accessToken: data.session.access_token })
+              }
+            })
+          }
+        })
         joined.onLeave((code) => {
+          clearReconnectionSession()
           if (active) {
             onEnd(
               code === 4001
                 ? 'Tu sesión terminó. Vuelve a entrar con una sesión válida.'
-                : 'Se perdió la conexión. Puedes volver a entrar.',
+                : code === 4003
+                  ? 'Fuiste expulsado de la sala por administración.'
+                  : code === 4004
+                    ? 'La sala fue cerrada por administración.'
+                    : 'Se perdió la conexión. Puedes volver a entrar.',
             )
           }
         })
@@ -429,7 +539,13 @@ function ArenaSession({
         })
         setStatus('Conectado')
       } catch (error) {
+        clearReconnectionSession()
         if (!active) return
+
+        if (roomRequest.mode === 'reconnect') {
+          onEnd('La reserva de 30 s expiró o la sala ya no está disponible.')
+          return
+        }
 
         if (error instanceof MatchMakeError && error.code === ErrorCode.MATCHMAKE_INVALID_ROOM_ID) {
           onEnd(
@@ -469,7 +585,7 @@ function ArenaSession({
       customEmoteTriggerRef.current = null
       disconnect?.()
     }
-  }, [playerName, playerSkin, playerWeapon, roomRequest, onEnd])
+  }, [accountId, isSpectator, playerName, playerSkin, playerWeapon, roomRequest, onEnd])
 
   const closePracticeArsenal = useCallback(() => {
     setPracticeArsenalOpen(false)
@@ -648,7 +764,12 @@ function ArenaSession({
     } as Record<string, string>
   )[hud.matchMeta.saveStatus]
   const showTouchControls = Boolean(
-    controls && touchMode && !localPaused && !practiceArsenalOpen && hud.matchMeta.phase !== 'finished',
+    !isSpectator &&
+      controls &&
+      touchMode &&
+      !localPaused &&
+      !practiceArsenalOpen &&
+      hud.matchMeta.phase !== 'finished',
   )
   const resultsTitle =
     hud.matchMeta.gameMode === 'tdm'
@@ -684,12 +805,16 @@ function ArenaSession({
         sizeLabel={MAP_LABEL_BY_SIZE[hud.matchMeta.mapSize]}
         playerCount={hud.playerCount}
         maxPlayers={hud.matchMeta.maxPlayers}
+        spectatorCount={hud.matchMeta.spectatorCount}
+        isSpectator={isSpectator}
+        reconnecting={reconnecting}
+        netQuality={netQuality}
         clock={hud.clock}
         scoreLine={hud.scoreLine}
         killsToWin={hud.matchMeta.killsToWin}
         targetLabel={hud.matchMeta.gameMode === 'gungame' ? 'Armas' : 'Meta'}
         status={status}
-        connected={Boolean(controls)}
+        connected={Boolean(controls) && !reconnecting}
         gamepadConnected={gamepadConnected}
         touchMode={touchMode}
         fullscreen={isFullscreen}
@@ -699,11 +824,21 @@ function ArenaSession({
         onTouchToggle={() => { resetTouchInput(); setTouchMode(value => !value) }}
         onFullscreen={() => { void toggleFullscreen() }}
         onToggleScoreboard={controls && hud.matchMeta.phase !== 'finished' ? toggleScoreboard : undefined}
-        onExit={onExit}
-        onSignOut={onSignOut}
+        onExit={() => { clearReconnectionSession(); onExit() }}
+        onSignOut={() => { clearReconnectionSession(); onSignOut() }}
       />
 
       <div className={`arena-stage${showTouchControls ? ' has-touch-controls' : ''}`}>
+        {reconnecting && (
+          <div className="arena-reconnect-banner" role="alert">
+            Conexión perdida — reconectando automáticamente (reserva de 30 s)…
+          </div>
+        )}
+        {!reconnecting && controls && netQuality.packetLossPct >= 15 && (
+          <div className="arena-packet-banner" role="status">
+            Inestabilidad de red detectada ({netQuality.packetLossPct}% pérdida de paquetes · {netQuality.rttMs ?? '—'} ms)
+          </div>
+        )}
         {controls && hud.matchMeta.phase === 'waiting' && (
           <div className="arena-waiting-banner" role="status">
             <span>
@@ -714,7 +849,7 @@ function ArenaSession({
                 ? 'Se necesitan al menos dos jugadores.'
                 : 'Esperando al anfitrión para iniciar.'}
             </span>
-            {controls.playerId === hud.matchMeta.hostId && (
+            {!isSpectator && controls.playerId === hud.matchMeta.hostId && (
               <button
                 type="button"
                 className="arena-mini-btn is-primary"
@@ -736,7 +871,7 @@ function ArenaSession({
         )}
 
         <div className="arena-viewport"><div className="arena-canvas-wrap">
-          {controls && localWeaponSpec && localHud && (
+          {!isSpectator && controls && localWeaponSpec && localHud && (
             <div className="arena-hud-bottom" role="status">
               <div className="arena-hud-badges-row">
                 {hud.matchMeta.gameMode === 'tdm' && localHud.team && (
@@ -862,7 +997,7 @@ function ArenaSession({
             </div>
           )}
 
-          {controls && !touchMode && hud.matchMeta.phase === 'waiting' && (
+          {!isSpectator && controls && !touchMode && hud.matchMeta.phase === 'waiting' && (
             <div className="arena-pc-legend" aria-label="Leyenda de controles de PC">
               <span><kbd>{moveKeysLabel}</kbd> Mover</span>
               <span><kbd>{shootKeyLabel}</kbd> Disparar</span>
@@ -875,7 +1010,7 @@ function ArenaSession({
             </div>
           )}
 
-          {controls && hud.matchMeta.gameMode === 'practice' && hud.matchMeta.phase === 'playing' && (
+          {!isSpectator && controls && hud.matchMeta.gameMode === 'practice' && hud.matchMeta.phase === 'playing' && (
             <button
               type="button"
               className="arena-practice-fab"
@@ -885,6 +1020,40 @@ function ArenaSession({
               <span>Arsenal</span>
               {!touchMode && <kbd>B</kbd>}
             </button>
+          )}
+
+          {isSpectator && controls && hud.matchMeta.phase !== 'finished' && (
+            <div className="arena-spectator-bar" role="region" aria-label="Controles de espectador">
+              <button
+                type="button"
+                className="arena-mini-btn"
+                onClick={() => spectatorControlRef.current?.cycleTarget(-1)}
+                title="Jugador anterior (Q / ←)"
+              >
+                ◀ Anterior
+              </button>
+              <span className="arena-spectator-status">
+                {spectatorUi.cameraMode === 'free'
+                  ? 'Cámara libre (WASD / Arrastrar)'
+                  : `Siguiendo a: ${spectatorUi.targetName || 'Sin jugadores'}`}
+              </span>
+              <button
+                type="button"
+                className="arena-mini-btn"
+                onClick={() => spectatorControlRef.current?.cycleTarget(1)}
+                title="Siguiente jugador (E / →)"
+              >
+                Siguiente ▶
+              </button>
+              <button
+                type="button"
+                className="arena-mini-btn is-primary"
+                onClick={() => spectatorControlRef.current?.toggleCameraMode()}
+                title="Alternar cámara libre / seguir (F / Espacio)"
+              >
+                {spectatorUi.cameraMode === 'free' ? 'Seguir jugador' : 'Cámara libre'}
+              </button>
+            </div>
           )}
 
           {controls && stateReady && (
@@ -908,6 +1077,9 @@ function ArenaSession({
               onMenuToggle={() => { resetTouchInput(); setLocalPaused(prev => !prev) }}
               onPracticeArsenalToggle={togglePracticeArsenal}
               onGamepadChange={setGamepadConnected}
+              isSpectator={isSpectator}
+              spectatorControlRef={spectatorControlRef}
+              onSpectatorStateChange={setSpectatorUi}
               resumeSignal={resumeSignal}
               controls={controls}
             />
@@ -1081,6 +1253,9 @@ export default function App({
   const [controlsModalOpen, setControlsModalOpen] = useState(false)
   const [touchEditorOpen, setTouchEditorOpen] = useState(false)
   const [rankingsOpen, setRankingsOpen] = useState(false)
+  const [isAdmin, setIsAdmin] = useState(false)
+  const [adminOpen, setAdminOpen] = useState(false)
+  const [maintenanceNotice, setMaintenanceNotice] = useState('')
   const [saving, setSaving] = useState(false)
   const [savedMessage, setSavedMessage] = useState('')
   const [playerName, setPlayerName] = useState<string | null>(null)
@@ -1163,14 +1338,43 @@ export default function App({
     return () => controller.abort()
   }, [])
 
+  useEffect(() => {
+    let active = true
+    const client = supabase
+    if (!client) return
+    void client.auth
+      .getSession()
+      .then(async ({ data }) => {
+        if (!active) return
+        const token = data.session?.access_token
+        const result = await checkAdminAccess(GAME_SERVER_URL, token)
+        if (active) setIsAdmin(result.isAdmin)
+      })
+      .catch(() => {
+        if (active) setIsAdmin(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [profile.id])
+
   const loadPublicRooms = useCallback(async () => {
     setRoomsLoading(true)
     setRoomsError('')
     try {
       const response = await fetch(toApiUrl(GAME_SERVER_URL, '/api/rooms'))
       if (!response.ok) throw new Error('HTTP error')
-      const data = (await response.json()) as { rooms?: PublicRoomSummary[] }
+      const data = (await response.json()) as {
+        rooms?: PublicRoomSummary[]
+        maintenance?: boolean
+        maintenanceMessage?: string
+      }
       setPublicRooms(Array.isArray(data.rooms) ? data.rooms : [])
+      setMaintenanceNotice(
+        data.maintenance
+          ? data.maintenanceMessage || 'Servidor en mantenimiento: no se pueden crear nuevas salas.'
+          : '',
+      )
     } catch {
       setRoomsError('No se pudo cargar la lista de salas públicas.')
     } finally {
@@ -1179,7 +1383,7 @@ export default function App({
   }, [])
 
   useEffect(() => {
-    if (playerName !== null || rankingsOpen) return
+    if (playerName !== null || rankingsOpen || adminOpen) return
     let active = true
     queueMicrotask(() => {
       if (active) void loadPublicRooms()
@@ -1191,7 +1395,21 @@ export default function App({
       active = false
       window.clearInterval(timer)
     }
-  }, [playerName, rankingsOpen, loadPublicRooms])
+  }, [playerName, rankingsOpen, adminOpen, loadPublicRooms])
+
+  useEffect(() => {
+    const saved = loadReconnectionSession(profile.id)
+    if (!saved || !validUsername(profile.username ?? '')) return
+    let active = true
+    queueMicrotask(() => {
+      if (!active) return
+      setPlayerName(profile.username)
+      setRoomRequest({ mode: 'reconnect', token: saved.token, code: saved.roomCode })
+    })
+    return () => {
+      active = false
+    }
+  }, [profile.id, profile.username])
 
   const returnToForm = useCallback((message: string) => {
     setEntryMessage(message)
@@ -1241,11 +1459,15 @@ export default function App({
     }
   }
 
+  if (adminOpen && isAdmin) {
+    return <AdminPanel serverUrl={GAME_SERVER_URL} onBack={() => setAdminOpen(false)} />
+  }
   if (rankingsOpen) return <Rankings onBack={() => setRankingsOpen(false)} />
 
   if (playerName !== null && roomRequest !== null) {
     return (
       <ArenaSession
+        accountId={profile.id}
         playerName={playerName}
         playerSkin={skin}
         playerWeapon={selectedWeapon}
@@ -1284,6 +1506,11 @@ export default function App({
             </div>
           </div>
           <div className="lobby-topbar-actions">
+            {isAdmin && (
+              <button type="button" className="auth-text-button" onClick={() => setAdminOpen(true)}>
+                Panel Admin
+              </button>
+            )}
             <button type="button" className="auth-text-button" onClick={() => setRankingsOpen(true)}>
               Rankings y estadísticas
             </button>
@@ -1296,8 +1523,13 @@ export default function App({
           </div>
         </header>
 
-        {(entryMessage || accountNotice || savedMessage) && (
+        {(entryMessage || accountNotice || savedMessage || maintenanceNotice) && (
           <div className="lobby-messages">
+            {maintenanceNotice && (
+              <p className="lobby-alert" role="status">
+                {maintenanceNotice}
+              </p>
+            )}
             {entryMessage && (
               <p className="lobby-alert" role="alert">
                 {entryMessage}
@@ -1493,6 +1725,17 @@ export default function App({
                 >
                   Unirse
                 </button>
+                <button
+                  type="button"
+                  className="kenney-btn-secondary"
+                  disabled={!validUsername(profile.username ?? '') || saving}
+                  onClick={() => {
+                    const normalized = normalizeRoomCode(joinCode)
+                    void saveProfile({ mode: 'join', code: normalized, spectator: true })
+                  }}
+                >
+                  Observar
+                </button>
               </div>
             </div>
 
@@ -1530,24 +1773,38 @@ export default function App({
                           <span className={`room-phase-tag is-${room.phase}`}>
                             {room.phase === 'playing' ? 'En curso' : 'En espera'}
                           </span>
+                          {room.isFull && <span className="room-phase-tag is-full">Llena</span>}
                         </strong>
                         <span>
                           Código: {room.code} · {gameModeLabel(normalizeGameMode(room.gameMode))} ·{' '}
                           {ENVIRONMENT_OPTIONS.find(option => option.id === normalizeEnvironment(room.environment))?.label} ·{' '}
                           {MAP_LABEL_BY_SIZE[room.mapSize]} · {room.clients}/{room.maxClients}
+                          {(room.spectators ?? 0) > 0 ? ` · 👁 ${room.spectators}` : ''}
                           {room.hostName ? ` · Anfitrión: ${room.hostName}` : ''}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="kenney-btn-primary"
-                        disabled={!validUsername(profile.username ?? '') || saving}
-                        onClick={() => {
-                          void saveProfile({ mode: 'join', code: room.code })
-                        }}
-                      >
-                        Entrar
-                      </button>
+                      <div className="public-room-actions">
+                        <button
+                          type="button"
+                          className="kenney-btn-primary"
+                          disabled={!validUsername(profile.username ?? '') || saving || Boolean(room.isFull)}
+                          onClick={() => {
+                            void saveProfile({ mode: 'join', code: room.code })
+                          }}
+                        >
+                          {room.isFull ? 'Llena' : 'Entrar'}
+                        </button>
+                        <button
+                          type="button"
+                          className="kenney-btn-secondary"
+                          disabled={!validUsername(profile.username ?? '') || saving}
+                          onClick={() => {
+                            void saveProfile({ mode: 'join', code: room.code, spectator: true })
+                          }}
+                        >
+                          Observar
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>

@@ -22,6 +22,12 @@ import type { TouchInputState } from './touchInput'
 export type MatchPhase = 'waiting' | 'playing' | 'finished'
 export type PlayerSkin = 'fox' | 'squirrel' | 'mouse' | 'rabbit'
 export type TeamColor = 'orange' | 'blue'
+export type SpectatorCameraMode = 'follow' | 'free'
+export type SpectatorUiState = {
+    cameraMode: SpectatorCameraMode
+    targetId: string | null
+    targetName: string
+}
 export type MeleeWeaponType = 'knife' | 'axe'
 export type WeaponType =
     | 'pistol'
@@ -65,6 +71,7 @@ export type PlayerState = {
     kills: number
     deaths: number
     isDead: boolean
+    isDisconnected?: boolean
     isBot?: boolean
     hasCustomEmote?: boolean
     emote: string
@@ -279,6 +286,20 @@ export default class ArenaScene extends Phaser.Scene {
     private lastMinimapDrawAt = -1000
     private isReady = false
 
+    private spectatorMode = false
+    private spectatorCameraMode: SpectatorCameraMode = 'follow'
+    private spectatorTargetId: string | null = null
+    private freeCamX = 0
+    private freeCamY = 0
+    private freeDragActive = false
+    private freeDragStartX = 0
+    private freeDragStartY = 0
+    private freeDragLastX = 0
+    private freeDragLastY = 0
+    private spectatorKeys = new Set<string>()
+    private onSpectatorStateChange?: (state: SpectatorUiState) => void
+    private lastSpectatorUiKey = ''
+
     private controls: ArenaControls
     private cleanupControls?: () => void
     private dispatchAction?: (action: ArenaActionKind) => void
@@ -363,12 +384,17 @@ export default class ArenaScene extends Phaser.Scene {
 
     create() {
         this.isReady = true
-        this.input.setDefaultCursor(this.touchMode ? 'default' : 'none')
+        this.input.setDefaultCursor(this.touchMode || this.spectatorMode ? 'default' : 'none')
         this.input.mouse?.disableContextMenu()
         this.cameras.main.setBounds(0, 0, this.arenaMap.width, this.arenaMap.height)
+        this.freeCamX = this.arenaMap.width / 2
+        this.freeCamY = this.arenaMap.height / 2
 
         this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
             this.isReady = false
+            this.spectatorKeys.clear()
+            this.freeDragActive = false
+            this.onSpectatorStateChange = undefined
             this.input.setDefaultCursor('default')
             if (document.pointerLockElement === this.game.canvas) {
                 document.exitPointerLock?.()
@@ -430,7 +456,20 @@ export default class ArenaScene extends Phaser.Scene {
         for (const [sessionId, dataUrl] of this.customEmoteDataUrls) {
             this.loadCustomEmoteTexture(sessionId, dataUrl)
         }
-        if (this.arenaMap.id !== 'small') {
+        if (this.spectatorMode) {
+            const target = this.resolveSpectatorTarget()
+            const targetView = target ? this.playerViews.get(target.id) : undefined
+            if (targetView) {
+                this.freeCamX = targetView.root.x
+                this.freeCamY = targetView.root.y
+                if (this.arenaMap.id !== 'small') {
+                    this.cameras.main.centerOn(targetView.root.x, targetView.root.y)
+                }
+            } else if (this.arenaMap.id !== 'small') {
+                this.cameras.main.centerOn(this.freeCamX, this.freeCamY)
+            }
+            this.emitSpectatorState()
+        } else if (this.arenaMap.id !== 'small') {
             const localView = this.playerViews.get(this.controls.playerId)
             if (localView) {
                 this.cameras.main.centerOn(localView.root.x, localView.root.y)
@@ -583,7 +622,41 @@ export default class ArenaScene extends Phaser.Scene {
             }
         }
 
-        if (this.arenaMap.id !== 'small') {
+        if (this.spectatorMode) {
+            if (this.spectatorCameraMode === 'free' && !this.isPaused && this.currentPhase !== 'finished') {
+                const moveX =
+                    Number(this.spectatorKeys.has('KeyD')) - Number(this.spectatorKeys.has('KeyA'))
+                const moveY =
+                    Number(this.spectatorKeys.has('KeyS')) - Number(this.spectatorKeys.has('KeyW'))
+                if (moveX !== 0 || moveY !== 0) {
+                    const len = Math.hypot(moveX, moveY) || 1
+                    const speed = 520
+                    this.freeCamX = Math.max(
+                        0,
+                        Math.min(this.arenaMap.width, this.freeCamX + (moveX / len) * speed * dtSec),
+                    )
+                    this.freeCamY = Math.max(
+                        0,
+                        Math.min(this.arenaMap.height, this.freeCamY + (moveY / len) * speed * dtSec),
+                    )
+                }
+            }
+
+            if (this.spectatorCameraMode === 'follow') {
+                const target = this.resolveSpectatorTarget()
+                const targetView = target ? this.playerViews.get(target.id) : undefined
+                if (targetView) {
+                    this.freeCamX = targetView.root.x
+                    this.freeCamY = targetView.root.y
+                    if (this.arenaMap.id !== 'small') {
+                        this.cameras.main.centerOn(targetView.root.x, targetView.root.y)
+                    }
+                }
+            } else if (this.arenaMap.id !== 'small') {
+                this.cameras.main.centerOn(this.freeCamX, this.freeCamY)
+            }
+            this.emitSpectatorState()
+        } else if (this.arenaMap.id !== 'small') {
             const localView = this.playerViews.get(this.controls.playerId)
             if (localView) {
                 this.cameras.main.centerOn(localView.root.x, localView.root.y)
@@ -838,11 +911,99 @@ export default class ArenaScene extends Phaser.Scene {
     setTouchMode(enabled: boolean) {
         this.touchMode = enabled
         if (this.isReady) {
-            this.input.setDefaultCursor(enabled ? 'default' : 'none')
-            if (enabled && this.game?.canvas && document.pointerLockElement === this.game.canvas) {
+            this.input.setDefaultCursor(enabled || this.spectatorMode ? 'default' : 'none')
+            if ((enabled || this.spectatorMode) && this.game?.canvas && document.pointerLockElement === this.game.canvas) {
                 document.exitPointerLock?.()
             }
         }
+    }
+
+    setSpectatorMode(enabled: boolean) {
+        this.spectatorMode = enabled
+        if (enabled) {
+            this.spectatorCameraMode = 'follow'
+            this.spectatorKeys.clear()
+            this.freeDragActive = false
+            if (this.isReady) {
+                this.input.setDefaultCursor('default')
+                if (this.game?.canvas && document.pointerLockElement === this.game.canvas) {
+                    document.exitPointerLock?.()
+                }
+            }
+            this.emitSpectatorState()
+        }
+    }
+
+    setSpectatorStateListener(listener?: (state: SpectatorUiState) => void) {
+        this.onSpectatorStateChange = listener
+        this.lastSpectatorUiKey = ''
+        if (this.spectatorMode) {
+            this.emitSpectatorState()
+        }
+    }
+
+    private resolveSpectatorTarget(): PlayerState | undefined {
+        const candidates = this.players.filter((p) => !p.isBot)
+        const pool = candidates.length > 0 ? candidates : this.players
+        if (pool.length === 0) return undefined
+        if (this.spectatorTargetId) {
+            const current = pool.find((p) => p.id === this.spectatorTargetId)
+            if (current) return current
+        }
+        const alive = pool.find((p) => !p.isDead) ?? pool[0]
+        this.spectatorTargetId = alive.id
+        return alive
+    }
+
+    private emitSpectatorState() {
+        if (!this.onSpectatorStateChange) return
+        const target = this.spectatorCameraMode === 'follow' ? this.resolveSpectatorTarget() : undefined
+        const next: SpectatorUiState = {
+            cameraMode: this.spectatorCameraMode,
+            targetId: target?.id ?? this.spectatorTargetId,
+            targetName: target?.name ?? '',
+        }
+        const key = `${next.cameraMode}:${next.targetId ?? ''}:${next.targetName}`
+        if (key === this.lastSpectatorUiKey) return
+        this.lastSpectatorUiKey = key
+        this.onSpectatorStateChange(next)
+    }
+
+    cycleSpectatorTarget(delta: -1 | 1) {
+        const candidates = this.players.filter((p) => !p.isBot)
+        const pool = candidates.length > 0 ? candidates : this.players
+        if (pool.length === 0) return
+        const idx = pool.findIndex((p) => p.id === this.spectatorTargetId)
+        const nextIdx =
+            idx === -1 ? 0 : (idx + delta + pool.length) % pool.length
+        this.spectatorTargetId = pool[nextIdx].id
+        this.spectatorCameraMode = 'follow'
+        this.emitSpectatorState()
+    }
+
+    selectSpectatorTarget(playerId: string) {
+        if (!this.playerById.has(playerId)) return
+        this.spectatorTargetId = playerId
+        this.spectatorCameraMode = 'follow'
+        this.emitSpectatorState()
+    }
+
+    toggleSpectatorCameraMode() {
+        if (this.spectatorCameraMode === 'follow') {
+            const target = this.resolveSpectatorTarget()
+            const view = target ? this.playerViews.get(target.id) : undefined
+            if (view) {
+                this.freeCamX = view.root.x
+                this.freeCamY = view.root.y
+            } else {
+                this.freeCamX = this.arenaMap.width / 2
+                this.freeCamY = this.arenaMap.height / 2
+            }
+            this.spectatorCameraMode = 'free'
+        } else {
+            this.spectatorCameraMode = 'follow'
+        }
+        this.emitSpectatorState()
     }
 
     setPaused(paused: boolean) {
@@ -912,7 +1073,7 @@ export default class ArenaScene extends Phaser.Scene {
     resume() {
         this.isPaused = false
         this.controls.sendPause?.(false)
-        if (!this.touchMode && this.currentPhase !== 'finished') {
+        if (!this.touchMode && !this.spectatorMode && this.currentPhase !== 'finished') {
             this.game.canvas.requestPointerLock?.()
         }
     }
@@ -1003,7 +1164,7 @@ export default class ArenaScene extends Phaser.Scene {
         if (!this.aimCrosshair) return
 
         const localPlayer = this.playerById.get(this.controls.playerId)
-        if (!localPlayer || localPlayer.isDead || this.currentPhase === 'finished' || this.isPaused) {
+        if (this.spectatorMode || !localPlayer || localPlayer.isDead || this.currentPhase === 'finished' || this.isPaused) {
             this.aimCrosshair.setVisible(false)
             return
         }
@@ -1188,6 +1349,7 @@ export default class ArenaScene extends Phaser.Scene {
         }
 
         const sendInput = (force = false) => {
+            if (this.spectatorMode) return
             const pad = pickActiveGamepad(navigator.getGamepads?.())
             reportGamepadState(Boolean(pad))
             const padSample = pad ? readGamepadInput(pad) : null
@@ -1341,6 +1503,17 @@ export default class ArenaScene extends Phaser.Scene {
         }
 
         const onPointerMove = (next: Phaser.Input.Pointer) => {
+            if (this.spectatorMode) {
+                if (this.freeDragActive && this.spectatorCameraMode === 'free' && !this.isPaused) {
+                    const dx = next.x - this.freeDragLastX
+                    const dy = next.y - this.freeDragLastY
+                    this.freeDragLastX = next.x
+                    this.freeDragLastY = next.y
+                    this.freeCamX = Math.max(0, Math.min(this.arenaMap.width, this.freeCamX - dx))
+                    this.freeCamY = Math.max(0, Math.min(this.arenaMap.height, this.freeCamY - dy))
+                }
+                return
+            }
             if (this.touchMode || this.isPaused || this.currentPhase === 'finished') return
             if (document.pointerLockElement === this.game.canvas) return
             const player = this.playerById.get(this.controls.playerId)
@@ -1367,6 +1540,16 @@ export default class ArenaScene extends Phaser.Scene {
         }
 
         const onPointerDown = (next: Phaser.Input.Pointer) => {
+            if (this.spectatorMode) {
+                if (!this.isPaused && this.currentPhase !== 'finished') {
+                    this.freeDragStartX = next.x
+                    this.freeDragStartY = next.y
+                    this.freeDragLastX = next.x
+                    this.freeDragLastY = next.y
+                    this.freeDragActive = this.spectatorCameraMode === 'free'
+                }
+                return
+            }
             if (this.touchMode || this.isPaused || this.currentPhase === 'finished') return
             if (document.pointerLockElement !== this.game.canvas) {
                 this.game.canvas.requestPointerLock?.()
@@ -1377,6 +1560,26 @@ export default class ArenaScene extends Phaser.Scene {
         }
 
         const onPointerUp = (next: Phaser.Input.Pointer) => {
+            if (this.spectatorMode) {
+                const dragged = Math.hypot(next.x - this.freeDragStartX, next.y - this.freeDragStartY) >= 8
+                this.freeDragActive = false
+                if (!dragged && !this.isPaused && this.currentPhase !== 'finished') {
+                    const world = this.cameras.main.getWorldPoint(next.x, next.y)
+                    let closestId: string | null = null
+                    let bestDist = 48
+                    for (const [id, view] of this.playerViews) {
+                        const d = Math.hypot(world.x - view.root.x, world.y - view.root.y)
+                        if (d < bestDist) {
+                            bestDist = d
+                            closestId = id
+                        }
+                    }
+                    if (closestId) {
+                        this.selectSpectatorTarget(closestId)
+                    }
+                }
+                return
+            }
             pressedMouse.delete(`Mouse${next.button}`)
         }
 
@@ -1407,7 +1610,7 @@ export default class ArenaScene extends Phaser.Scene {
         }
 
         const onPointerLockChange = () => {
-            if (this.touchMode) return
+            if (this.touchMode || this.spectatorMode) return
             const locked = document.pointerLockElement === this.game.canvas
             if (locked) {
                 if (this.isPaused) {
@@ -1462,6 +1665,31 @@ export default class ArenaScene extends Phaser.Scene {
                 return
             }
 
+            if (this.spectatorMode) {
+                if (!hasFocus() || this.isPaused) return
+                if (!event.repeat) {
+                    if (event.code === 'KeyQ' || event.code === 'ArrowLeft') {
+                        event.preventDefault()
+                        this.cycleSpectatorTarget(-1)
+                        return
+                    }
+                    if (event.code === 'KeyE' || event.code === 'ArrowRight') {
+                        event.preventDefault()
+                        this.cycleSpectatorTarget(1)
+                        return
+                    }
+                    if (event.code === 'KeyF' || event.code === 'Space') {
+                        event.preventDefault()
+                        this.toggleSpectatorCameraMode()
+                        return
+                    }
+                }
+                if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown'].includes(event.code)) {
+                    this.spectatorKeys.add(event.code)
+                }
+                return
+            }
+
             if (!hasFocus() || event.repeat || this.isPaused) return
             if (
                 event.code === 'Space' ||
@@ -1484,6 +1712,10 @@ export default class ArenaScene extends Phaser.Scene {
         }
 
         const onKeyUp = (event: KeyboardEvent) => {
+            if (this.spectatorMode) {
+                this.spectatorKeys.delete(event.code)
+                return
+            }
             if (pressedCodes.delete(event.code) && hasFocus() && !this.isPaused) sendInput()
         }
 
@@ -2109,6 +2341,12 @@ export default class ArenaScene extends Phaser.Scene {
             }
 
             const facingLeft = player.aimAngle > Math.PI / 2 || player.aimAngle < -Math.PI / 2
+            const disconnectedNow = Boolean(player.isDisconnected)
+            const expectedLabel = disconnectedNow ? `${player.name} (Reconectando…)` : player.name
+            if (view.label.text !== expectedLabel) {
+                view.label.setText(expectedLabel)
+            }
+            view.root.setAlpha(disconnectedNow ? 0.52 : 1)
             view.isDead = isDeadNow
             if (!isLocal || isDeadNow || this.isPaused || this.currentPhase === 'finished' || !this.sampleLiveControl) {
                 view.body.setFlipX(facingLeft)

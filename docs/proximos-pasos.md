@@ -31,7 +31,7 @@ Ver [rankings.md](rankings.md) para activar la migración, configurar la clave p
 
 Ya están implementados el ranking con fotos, tabla/búsqueda/paginación, top diez y Mis estadísticas con tarjetas, dos gráficas e historial. Los perfiles completos sin partidas aparecen sin clasificar; los incompletos no se incluyen. ESC abre un menú local y no pausa la simulación.
 
-El sistema ya soporta múltiples salas simultáneas (públicas y privadas con código de 6 caracteres), selección de capacidad (`4`, `10` o `20` jugadores) acoplada al tamaño del mapa (`Pequeño`, `Mediano`, `Grande`), controles táctiles para móvil/tablet, pantalla completa y mandos USB/Bluetooth. Salir o perder la conexión supone abandono inmediato; la reconexión con treinta segundos de reserva requiere otro bloque. Al reiniciar se recuperan cierres pendientes y las rondas abiertas se marcan interrumpidas sin estadísticas competitivas.
+El sistema ya soporta múltiples salas simultáneas (públicas y privadas con código de 6 caracteres), selección de capacidad (`4`, `10` o `20` jugadores) acoplada al tamaño del mapa (`Pequeño`, `Mediano`, `Grande`), **reconexión con reserva de 30 segundos (`allowReconnection`)**, **Modo Espectador** (cámara libre o seguimiento en salas llenas o en curso), **indicador de ping/pérdida de paquetes en tiempo real**, controles táctiles para móvil/tablet, pantalla completa y mandos USB/Bluetooth. Al reiniciar se recuperan cierres pendientes y las rondas abiertas se marcan interrumpidas sin estadísticas competitivas.
 
 Las etapas y garantías siguientes sirven como lista de verificación. Implementación local no equivale a configuración remota ni a prueba de aceptación con dos cuentas reales.
 
