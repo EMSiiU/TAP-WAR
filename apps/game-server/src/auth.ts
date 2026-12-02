@@ -1,11 +1,18 @@
 import { createClient } from '@supabase/supabase-js'
+import { findActiveAccountSuspension, type AccountSuspension } from './moderation.js'
 
 export type AuthConfiguration = { url: string; key: string }
 export type VerifiedAccount = {
   accountId: string
   name: string
   expiresAt: number
+  isAdmin?: boolean
   customEmoteDataUrl?: string
+}
+
+export type AdminAccessConfig = {
+  adminUserIds: readonly string[]
+  adminUsernames: readonly string[]
 }
 
 export const MAX_CUSTOM_EMOTE_BYTES = 128 * 1024
@@ -41,6 +48,7 @@ export async function verifyArenaAccount(
   token: unknown,
   config: AuthConfiguration = authConfiguration(),
   fetcher: typeof fetch = fetch,
+  checkSuspension: (accountId: string, username: string) => AccountSuspension | null = findActiveAccountSuspension,
 ): Promise<VerifiedAccount> {
   if (typeof token !== 'string' || !token || token.length > 16384) {
     throw new Error('Inicia sesión antes de entrar a la arena.')
@@ -73,23 +81,41 @@ export async function verifyArenaAccount(
   }
 
   // Esta consulta lleva el JWT del jugador: RLS se aplica al perfil propio.
-  let profile: { id: string; username: unknown; custom_emote_path?: unknown } | null = null
+  let profile: { id: string; username: unknown; custom_emote_path?: unknown; is_admin?: unknown } | null = null
   let profileFailure: { code?: string; message?: string } | null = null
-  const withEmote = await supabase
+  const withAdminAndEmote = await supabase
     .from('profiles')
-    .select('id, username, custom_emote_path')
+    .select('id, username, custom_emote_path, is_admin')
     .eq('id', user.id)
     .single()
   if (
-    withEmote.error &&
-    (withEmote.error.code === '42703' || withEmote.error.code === 'PGRST204')
+    withAdminAndEmote.error &&
+    (withAdminAndEmote.error.code === '42703' || withAdminAndEmote.error.code === 'PGRST204')
   ) {
-    const legacy = await supabase.from('profiles').select('id, username').eq('id', user.id).single()
-    profile = legacy.data as { id: string; username: unknown } | null
-    profileFailure = legacy.error
+    const withEmote = await supabase
+      .from('profiles')
+      .select('id, username, custom_emote_path')
+      .eq('id', user.id)
+      .single()
+    if (
+      withEmote.error &&
+      (withEmote.error.code === '42703' || withEmote.error.code === 'PGRST204')
+    ) {
+      const legacy = await supabase.from('profiles').select('id, username').eq('id', user.id).single()
+      profile = legacy.data as { id: string; username: unknown } | null
+      profileFailure = legacy.error
+    } else {
+      profile = withEmote.data as { id: string; username: unknown; custom_emote_path?: unknown } | null
+      profileFailure = withEmote.error
+    }
   } else {
-    profile = withEmote.data as { id: string; username: unknown; custom_emote_path?: unknown } | null
-    profileFailure = withEmote.error
+    profile = withAdminAndEmote.data as {
+      id: string
+      username: unknown
+      custom_emote_path?: unknown
+      is_admin?: unknown
+    } | null
+    profileFailure = withAdminAndEmote.error
   }
   if (profileFailure || !profile || profile.id !== user.id) {
     throw new Error('No se pudo verificar tu perfil. Inténtalo de nuevo.')
@@ -99,6 +125,18 @@ export async function verifyArenaAccount(
     throw new Error('Elige un username válido en tu perfil antes de jugar.')
   }
   if (claims.exp * 1000 <= Date.now()) throw new Error('La sesión venció. Vuelve a iniciar sesión.')
+
+  const suspension = checkSuspension(user.id, profile.username)
+  if (suspension) {
+    if (suspension.expiresAt) {
+      const until = new Date(suspension.expiresAt).toLocaleString('es-MX', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      })
+      throw new Error(`Tu cuenta está suspendida hasta ${until}. Motivo: ${suspension.reason}`)
+    }
+    throw new Error(`Tu cuenta está suspendida por moderación. Motivo: ${suspension.reason}`)
+  }
 
   let customEmoteDataUrl: string | undefined
   if (isValidCustomEmotePath(profile.custom_emote_path, user.id)) {
@@ -126,6 +164,30 @@ export async function verifyArenaAccount(
     accountId: user.id,
     name: profile.username,
     expiresAt: claims.exp * 1000,
+    ...(profile.is_admin === true ? { isAdmin: true } : {}),
     ...(customEmoteDataUrl ? { customEmoteDataUrl } : {}),
+  }
+}
+
+export function isAccountAdmin(
+  account: Pick<VerifiedAccount, 'accountId' | 'name' | 'isAdmin'>,
+  adminConfig: AdminAccessConfig,
+): boolean {
+  if (account.isAdmin === true) return true
+  if (adminConfig.adminUserIds.includes(account.accountId.toLowerCase())) return true
+  if (adminConfig.adminUsernames.includes(account.name.toLowerCase())) return true
+  return false
+}
+
+export async function verifyAdminAccount(
+  token: unknown,
+  authCfg: AuthConfiguration = authConfiguration(),
+  adminCfg: AdminAccessConfig = { adminUserIds: [], adminUsernames: [] },
+  fetcher: typeof fetch = fetch,
+): Promise<{ account: VerifiedAccount; isAdmin: boolean }> {
+  const account = await verifyArenaAccount(token, authCfg, fetcher)
+  return {
+    account,
+    isAdmin: isAccountAdmin(account, adminCfg),
   }
 }

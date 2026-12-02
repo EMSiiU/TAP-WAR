@@ -24,6 +24,9 @@ Actualizado el 27 de noviembre de 2026. Este documento resume el alcance impleme
 | Preferencias | Personaje, arma y mira persistentes por cuenta |
 | Servidor | Token verificado, nombre obtenido del perfil y rechazo de cuentas anónimas o incompletas |
 | Sesiones | Salir de arena conserva la cuenta; cerrar sesión desconecta el juego; vencimiento y renovación del token |
+| Panel Admin | Centro de monitoreo en tiempo real (`/api/admin/*`) protegido por `profiles.is_admin` o `ADMIN_USER_IDS`/`ADMIN_USERNAMES`: gráficas de CPU, memoria RSS/Heap, event loop lag y tick de simulación; listado en vivo de salas/jugadores con expulsión (`4003`), cierre de sala (`4004`), avisos en pantalla, modo mantenimiento y reintento de `ResultStore` |
+| Resiliencia y Espectador | Reconexión automática con reserva de 30 s (`allowReconnection`/`onDrop`/`onReconnect` y recuperación de sesión en pestaña conservando plaza, kills, arma y dashes); Modo Espectador (acceso a salas llenas o en curso con cámara libre `WASD`/arrastre o seguimiento `Q`/`E`/clic sin consumir plaza); indicador de ping real (RTT ms), jitter y advertencia de pérdida de paquetes en el HUD |
+| Cuenta, Seguridad y Moderación | Pestaña **Seguridad** en `Mi perfil` para establecer/cambiar contraseña (incluyendo cuentas creadas con Google OAuth) y cerrar sesión en otros dispositivos (`signOut({ scope: 'others' })`); módulo de **Moderación y bloqueos temporales** en el servidor (`moderation.ts`) con suspensión/levantamiento desde el Panel Admin, expulsión inmediata y bloqueo en `verifyArenaAccount`; escaneo/purga segura de archivos huérfanos en Supabase Storage (`avatars` y `emotes`, `dry-run` + intervalo opcional `STORAGE_CLEANUP_INTERVAL_HOURS`) |
 | Ranking | Tabla global con fotos, puntos y puestos compartidos; búsqueda, paginación y gráfica top 10, solo autenticados |
 | Mis estadísticas | Tarjetas, rendimiento en diez partidas, distribución de resultados e historial propio |
 | Persistencia de partidas | Migración preparada; escritura exclusiva del servidor y cola local de reintentos. Activación remota pendiente |
@@ -73,11 +76,8 @@ Se verificó el escenario industrial con dos clientes reales de Colyseus (Auth/g
 
 ## Trabajo pendiente de implementación
 
-- Reconexión con reserva de participación durante 30 segundos: ver [próximos pasos](proximos-pasos.md).
 - SMTP y recuperación de contraseña.
 - Configuración y prueba de GitHub OAuth.
-- Pantalla de seguridad para establecer/cambiar contraseña.
 - Política de frecuencia para cambios de username.
-- Limpieza automática de archivos huérfanos o de cuentas eliminadas en Storage.
 
 La demostración admite desactivar Confirm email; es una opción del proyecto de Supabase y afecta a todos sus clientes. Para registros públicos se requiere confirmar correo y preparar el envío. Ver [configuración de autenticación](autenticacion-supabase.md).

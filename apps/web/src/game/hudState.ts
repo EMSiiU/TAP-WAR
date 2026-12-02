@@ -17,6 +17,7 @@ export type MatchMeta = {
   environment: MapEnvironment
   gameMode: GameMode
   maxPlayers: number
+  spectatorCount: number
   isPrivate: boolean
   hostId: string
   notice: string
@@ -83,6 +84,7 @@ export type HudSourceState = {
   environment?: string
   gameMode?: string
   maxPlayers?: number
+  spectatorCount?: number
   isPrivate?: boolean
   hostId?: string
   notice?: string
@@ -137,14 +139,16 @@ export function buildScoreLine(
     const topStr = leaders
       .map((p) => `${p.name} Nv.${Math.min(GUN_GAME_LADDER.length, (p.weaponTier ?? 0) + 1)}`)
       .join(' · ')
-    const ownTier = Math.min(GUN_GAME_LADDER.length, (localPlayer?.weaponTier ?? 0) + 1)
+    if (!localPlayer) return `Top: ${topStr}`
+    const ownTier = Math.min(GUN_GAME_LADDER.length, (localPlayer.weaponTier ?? 0) + 1)
     return `Top: ${topStr} | Tú: Nv.${ownTier}`
   }
 
   if (players.length <= 4) {
     return players.map((p) => `${p.name}: ${p.kills}`).join(' vs ')
   }
-  return `Top: ${leaders.map((p) => `${p.name} ${p.kills}`).join(' · ')} | Tú: ${localPlayer?.kills ?? 0}`
+  const topLine = `Top: ${leaders.map((p) => `${p.name} ${p.kills}`).join(' · ')}`
+  return localPlayer ? `${topLine} | Tú: ${localPlayer.kills ?? 0}` : topLine
 }
 
 export function buildScoreboardRows(
@@ -202,13 +206,14 @@ export function createInitialHudSnapshot(roomRequest: RoomJoinRequest): ArenaHud
 
   return {
     matchMeta: {
-      roomCode: roomRequest.mode === 'join' ? roomRequest.code : '',
+      roomCode: roomRequest.mode === 'join' || roomRequest.mode === 'reconnect' ? roomRequest.code : '',
       roomName: roomRequest.mode === 'create' ? roomRequest.roomName : '',
       mapSize,
       environment:
         roomRequest.mode === 'create' ? normalizeEnvironment(roomRequest.environment) : 'desert',
       gameMode,
       maxPlayers: isPractice ? 1 : roomRequest.mode === 'create' ? roomRequest.maxPlayers : 4,
+      spectatorCount: 0,
       isPrivate: roomRequest.mode === 'create' ? roomRequest.isPrivate : false,
       hostId: '',
       notice: '',
@@ -289,6 +294,7 @@ export function extractArenaHudSnapshot(
       environment: normalizeEnvironment(state.environment),
       gameMode,
       maxPlayers: typeof state.maxPlayers === 'number' ? state.maxPlayers : 4,
+      spectatorCount: typeof state.spectatorCount === 'number' ? state.spectatorCount : 0,
       isPrivate: Boolean(state.isPrivate),
       hostId: state.hostId ?? '',
       notice: state.notice ?? '',
@@ -381,6 +387,7 @@ export function areHudSnapshotsEqual(a: ArenaHudSnapshot, b: ArenaHudSnapshot): 
     ma.environment === mb.environment &&
     ma.gameMode === mb.gameMode &&
     ma.maxPlayers === mb.maxPlayers &&
+    ma.spectatorCount === mb.spectatorCount &&
     ma.isPrivate === mb.isPrivate &&
     ma.hostId === mb.hostId &&
     ma.notice === mb.notice &&

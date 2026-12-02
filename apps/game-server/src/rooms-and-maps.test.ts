@@ -12,7 +12,7 @@ import {
   type MapSize,
 } from './rooms/ArenaMaps.js'
 import { parseArenaInput } from './rooms/ArenaInput.js'
-import { ArenaRoom } from './rooms/ArenaRoom.js'
+import { ArenaRoom, MAX_SPECTATORS_PER_ROOM } from './rooms/ArenaRoom.js'
 
 function pointOverlapsObstacle(
   x: number,
@@ -98,7 +98,7 @@ test('allocateRoomCode genera codigos unicos y ArenaRoom.onCreate configura sala
   await room.onCreate({ maxPlayers: 20, isPrivate: true, roomName: 'Torneo' })
   try {
     assert.equal(room.autoDispose, true)
-    assert.equal(room.maxClients, 20)
+    assert.equal(room.maxClients, 20 + MAX_SPECTATORS_PER_ROOM)
     assert.equal(room.state.mapSize, 'large')
     assert.equal(room.state.maxPlayers, 20)
     assert.equal(room.state.isPrivate, true)

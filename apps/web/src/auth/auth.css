@@ -30,6 +30,17 @@
 .auth-file-label { font-weight: 700; }
 button:disabled { cursor: not-allowed; opacity: .6; }
 .auth-page button:focus-visible, .lobby-card button:focus-visible, .lobby-field input:focus-visible { outline: 3px solid #c85a3f; outline-offset: 3px; }
+.security-stack { display: flex; flex-direction: column; gap: 14px; text-align: left; }
+.security-box { padding: 14px; border: 2px solid #3d2e4f; border-radius: 8px; background: #fff9f2; }
+.security-box-title { margin: 0 0 8px; font-weight: 800; color: #3d2e4f; }
+.security-providers { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.security-provider-pill { font-size: .78rem; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: #e9decb; border: 1px solid #3d2e4f; color: #3d2e4f; }
+.auth-secondary-btn {
+  width: 100%; font: inherit; font-weight: 700; cursor: pointer;
+  border: 2px solid #3d2e4f; border-radius: 6px; padding: 10px 12px;
+  background: #fde2d8; color: #7f1d1d;
+}
+.auth-secondary-btn:hover:not(:disabled) { background: #f9ccc0; }
 @media (max-width: 420px) {
   .auth-characters { gap: 4px; }
   .auth-characters img { width: 52px; height: 52px; }

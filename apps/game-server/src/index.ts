@@ -1,7 +1,12 @@
-import { initializeResults } from './results.js'
+import { getResultStoreStatus, initializeResults, retryPendingResults } from './results.js'
 import { defineRoom, defineServer, matchMaker } from 'colyseus'
 import { ArenaRoom } from './rooms/ArenaRoom.js'
-import { authConfiguration } from './auth.js'
+import { authConfiguration, verifyAdminAccount } from './auth.js'
+import { adminTelemetry } from './adminMetrics.js'
+import { createAdminRouter } from './adminRoutes.js'
+import { initializeModeration } from './moderation.js'
+import { StorageCleanupService } from './storageCleanup.js'
+import { MAX_ACTIVE_ROOMS } from './rooms/ArenaMaps.js'
 import {
   buildSecurityHeaders,
   createRateLimiter,
@@ -15,6 +20,26 @@ import { createStaticMiddleware } from './static.js'
 const auth = authConfiguration()
 const config = parseServerConfig()
 await initializeResults()
+const moderationStore = await initializeModeration()
+const storageCleanup = new StorageCleanupService({
+  supabaseUrl: auth.url,
+  secretKey: process.env.SUPABASE_SECRET_KEY,
+})
+storageCleanup.startSchedule(config.storageCleanupIntervalHours, (report) => {
+  adminTelemetry.logEvent(
+    'info',
+    'system',
+    `Limpieza automática de Storage: ${report.totalDeleted} eliminados de ${report.totalOrphans} huérfanos.`,
+  )
+  void moderationStore.recordAction({
+    kind: 'storage_cleanup',
+    actor: 'sistema',
+    target: 'avatars+emotes',
+    detail: `Limpieza automática: ${report.totalDeleted} eliminados de ${report.totalOrphans} huérfanos.`,
+  })
+})
+adminTelemetry.startSampling()
+adminTelemetry.logEvent('info', 'system', 'Servidor TAP-WAR iniciado.')
 
 matchMaker.controller.DEFAULT_CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Origin, X-Requested-With, Content-Type, Accept, Authorization',
@@ -37,12 +62,13 @@ const server = defineServer({
 
     app.get('/health', (_request, response) => {
       response.setHeader('Cache-Control', 'no-store')
-      response.json({ ok: true })
+      response.json({ ok: true, maintenance: adminTelemetry.getMaintenance().enabled })
     })
 
     app.get('/api/rooms', async (_request, response) => {
       response.setHeader('Cache-Control', 'no-store')
       try {
+        const maintenance = adminTelemetry.getMaintenance()
         const listings = await matchMaker.query({
           name: 'arena',
           private: false,
@@ -51,10 +77,16 @@ const server = defineServer({
         const rooms = listings
           .filter((room) => {
             const meta = (room.metadata ?? {}) as Record<string, unknown>
-            return room.clients < room.maxClients && meta.phase !== 'finished' && meta.gameMode !== 'practice'
+            return meta.phase !== 'finished' && meta.gameMode !== 'practice'
           })
           .map((room) => {
             const meta = (room.metadata ?? {}) as Record<string, unknown>
+            const maxPlayers =
+              typeof meta.maxPlayers === 'number' ? meta.maxPlayers : room.maxClients
+            const playersCount =
+              typeof meta.playersCount === 'number' ? meta.playersCount : room.clients
+            const spectators =
+              typeof meta.spectatorCount === 'number' ? meta.spectatorCount : 0
             return {
               code: typeof meta.code === 'string' && meta.code ? meta.code : room.roomId,
               name: typeof meta.name === 'string' && meta.name ? meta.name : `Sala ${room.roomId}`,
@@ -63,17 +95,38 @@ const server = defineServer({
               environment: meta.environment === 'industrial' ? 'industrial' : 'desert',
               gameMode:
                 meta.gameMode === 'tdm' || meta.gameMode === 'gungame' ? meta.gameMode : 'ffa',
-              clients: room.clients,
-              maxClients: room.maxClients,
+              clients: playersCount,
+              maxClients: maxPlayers,
+              spectators,
+              isFull: playersCount >= maxPlayers,
               phase: meta.phase === 'playing' || meta.phase === 'finished' ? meta.phase : 'waiting',
               hostName: typeof meta.hostName === 'string' ? meta.hostName : '',
             }
           })
-        response.json({ rooms })
+        response.json({
+          rooms,
+          maintenance: maintenance.enabled,
+          maintenanceMessage: maintenance.message,
+        })
       } catch {
         response.status(500).json({ error: 'No se pudieron consultar las salas activas.' })
       }
     })
+
+    app.use(
+      '/api/admin',
+      createAdminRouter({
+        authConfig: auth,
+        serverConfig: config,
+        telemetry: adminTelemetry,
+        verifyAdmin: verifyAdminAccount,
+        getResultsStatus: getResultStoreStatus,
+        retryResults: retryPendingResults,
+        maxActiveRooms: MAX_ACTIVE_ROOMS,
+        moderation: moderationStore,
+        storageCleanup,
+      }),
+    )
 
     if (config.staticDir) {
       app.use(createStaticMiddleware(config.staticDir))
@@ -93,6 +146,7 @@ wrapHttpServer(httpServer, {
   trustProxy: config.trustProxy,
   matchmakeRateLimiter: createRateLimiter({ windowMs: 60_000, maxRequests: 60 }),
   apiRateLimiter: createRateLimiter({ windowMs: 60_000, maxRequests: 120 }),
+  onRateLimitBlocked: (bucket) => adminTelemetry.recordRateLimitBlocked(bucket),
 })
 
 console.log(

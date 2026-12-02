@@ -6,6 +6,7 @@ import ArenaScene, {
   type ArenaWorldSnapshot,
   type CrosshairStyle,
   type MatchPhase,
+  type SpectatorUiState,
 } from './ArenaScene'
 import type { GameMode, MapEnvironment, MapSize } from './arenaMaps'
 import type { PcControlConfig } from './keybindings'
@@ -34,6 +35,12 @@ type PhaserViewProps = {
   onMenuToggle?: () => void
   onPracticeArsenalToggle?: () => void
   onGamepadChange?: (connected: boolean) => void
+  isSpectator?: boolean
+  spectatorControlRef?: React.RefObject<{
+    cycleTarget: (delta: -1 | 1) => void
+    toggleCameraMode: () => void
+  } | null>
+  onSpectatorStateChange?: (state: SpectatorUiState) => void
   resumeSignal: number
   controls: ArenaControls
 }
@@ -58,6 +65,9 @@ function PhaserView({
   onMenuToggle,
   onPracticeArsenalToggle,
   onGamepadChange,
+  isSpectator,
+  spectatorControlRef,
+  onSpectatorStateChange,
   resumeSignal,
   controls,
 }: PhaserViewProps) {
@@ -72,6 +82,8 @@ function PhaserView({
   const onMenuToggleRef = useRef(onMenuToggle)
   const onPracticeArsenalToggleRef = useRef(onPracticeArsenalToggle)
   const onGamepadChangeRef = useRef(onGamepadChange)
+  const latestSpectatorRef = useRef(Boolean(isSpectator))
+  const onSpectatorStateChangeRef = useRef(onSpectatorStateChange)
 
   useEffect(() => {
     onMenuToggleRef.current = onMenuToggle
@@ -84,6 +96,15 @@ function PhaserView({
   useEffect(() => {
     onGamepadChangeRef.current = onGamepadChange
   }, [onGamepadChange])
+
+  useEffect(() => {
+    onSpectatorStateChangeRef.current = onSpectatorStateChange
+  }, [onSpectatorStateChange])
+
+  useEffect(() => {
+    latestSpectatorRef.current = Boolean(isSpectator)
+    sceneRef.current?.setSpectatorMode(Boolean(isSpectator))
+  }, [isSpectator])
 
   useEffect(() => {
     latestPhaseRef.current = phase
@@ -134,6 +155,8 @@ function PhaserView({
     scene.setPaused(latestPausedRef.current)
     scene.setCrosshairStyle(latestCrosshairRef.current)
     scene.setPcControls(latestPcControlsRef.current)
+    scene.setSpectatorMode(latestSpectatorRef.current)
+    scene.setSpectatorStateListener((state) => onSpectatorStateChangeRef.current?.(state))
     scene.setPracticeArsenalToggle(() => onPracticeArsenalToggleRef.current?.())
     if (customEmotesRef) {
       for (const [sessionId, dataUrl] of customEmotesRef.current) {
@@ -142,6 +165,13 @@ function PhaserView({
     }
     sceneRef.current = scene
     worldPushRef.current = (snapshot) => scene.applyWorldSnapshot(snapshot)
+
+    if (spectatorControlRef) {
+      spectatorControlRef.current = {
+        cycleTarget: (delta) => scene.cycleSpectatorTarget(delta),
+        toggleCameraMode: () => scene.toggleSpectatorCameraMode(),
+      }
+    }
 
     if (actionTriggerRef) {
       actionTriggerRef.current = (action) => scene.triggerAction(action)
@@ -190,6 +220,7 @@ function PhaserView({
 
     return () => {
       worldPushRef.current = null
+      if (spectatorControlRef) spectatorControlRef.current = null
       if (actionTriggerRef) actionTriggerRef.current = null
       if (explosionTriggerRef) explosionTriggerRef.current = null
       if (damageFeedbackTriggerRef) damageFeedbackTriggerRef.current = null
@@ -212,6 +243,7 @@ function PhaserView({
     damageFeedbackTriggerRef,
     customEmotesRef,
     customEmoteTriggerRef,
+    spectatorControlRef,
   ])
 
   useEffect(() => {

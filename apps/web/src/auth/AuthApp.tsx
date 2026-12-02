@@ -121,7 +121,13 @@ export default function AuthApp() {
   const [session, setSession] = useState<Session | null>(null)
   const [ready, setReady] = useState(false)
   const [profile, setProfile] = useState<Profile | null>(null)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    const hash = new URLSearchParams(window.location.hash.slice(1))
+    return params.has('error') || hash.has('error')
+      ? 'El proveedor no completó el acceso. Puedes intentarlo de nuevo.'
+      : ''
+  })
   const [retry, setRetry] = useState(0)
   const [signingOut, setSigningOut] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
@@ -131,8 +137,19 @@ export default function AuthApp() {
   useEffect(() => {
     if (!supabase) return
     let active = true
+    let currentUserId: string | undefined
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, value) => {
-      if (active) { setSession(value); setReady(true) }
+      if (!active) return
+      const nextUserId = value?.user.id
+      if (nextUserId !== currentUserId) {
+        currentUserId = nextUserId
+        setProfile(null)
+        setProfileOpen(false)
+        setAccountNotice('')
+        setError('')
+      }
+      setSession(value)
+      setReady(true)
     })
     void supabase.auth.getSession().then(({ error: failure }) => {
       if (active && failure) { setError('La sesión no pudo recuperarse. Vuelve a iniciar sesión.'); setReady(true) }
@@ -140,25 +157,20 @@ export default function AuthApp() {
     const params = new URLSearchParams(window.location.search)
     const hash = new URLSearchParams(window.location.hash.slice(1))
     if (params.has('error') || hash.has('error')) {
-      setError('El proveedor no completó el acceso. Puedes intentarlo de nuevo.')
       window.history.replaceState({}, '', window.location.pathname)
     }
     return () => { active = false; subscription.unsubscribe() }
   }, [])
 
   useEffect(() => {
-    setProfile(null)
-    setProfileOpen(false)
-    setAccountNotice('')
     if (!supabase || !userId) return
     let active = true
     const controller = new AbortController()
-    setError('')
     void supabase.from('profiles').select('*').eq('id', userId)
       .abortSignal(controller.signal).single().then(({ data, error: failure }) => {
         if (!active) return
         if (failure || !data) setError('No se pudo cargar tu perfil. Reintenta; si continúa, revisa que la cuenta tenga un perfil creado.')
-        else setProfile(data as Profile)
+        else { setError(''); setProfile(data as Profile) }
       })
     return () => { active = false; controller.abort() }
   }, [userId, retry])
@@ -169,7 +181,7 @@ export default function AuthApp() {
     try {
       const { error: failure } = await supabase.auth.signOut({ scope: 'local' })
       if (failure) setError('No se pudo cerrar la sesión. Inténtalo de nuevo.')
-      else { setSession(null); setProfile(null); setProfileOpen(false); setError('') }
+      else { setSession(null); setProfile(null); setProfileOpen(false); setAccountNotice(''); setError('') }
     } catch { setError('No se pudo cerrar la sesión. Inténtalo de nuevo.') }
     finally { setSigningOut(false) }
   }
@@ -179,12 +191,14 @@ export default function AuthApp() {
   if (!session) return <>{error && <p className="auth-global-alert" role="alert">{error}</p>}<Login /></>
   if (!profile || profile.id !== session.user.id) return <AccountCard>
     <p role={error ? 'alert' : 'status'}>{error || 'Cargando tu perfil…'}</p>
-    {error && <button className="lobby-submit" onClick={() => setRetry(value => value + 1)}>Reintentar</button>}
+    {error && <button className="lobby-submit" onClick={() => { setError(''); setRetry(value => value + 1) }}>Reintentar</button>}
     <button className="auth-text-button" onClick={() => { void signOut() }}>Cerrar sesión</button>
   </AccountCard>
   if (profileOpen || !validUsername(profile.username ?? '')) return <ProfileEditor
     key={`${profile.id}:${profile.updated_at}`}
-    profile={profile} onboarding={!validUsername(profile.username ?? '')}
+    profile={profile}
+    sessionUser={session.user}
+    onboarding={!validUsername(profile.username ?? '')}
     onSaved={(saved, cleanupPending) => {
       setProfile(current => current?.id === saved.id ? saved : current)
       setProfileOpen(false)

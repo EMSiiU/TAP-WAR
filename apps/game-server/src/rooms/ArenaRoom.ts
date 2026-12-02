@@ -26,6 +26,12 @@ import {
     parsePracticeAction,
 } from './PracticeMode.js'
 import { verifyArenaAccount, type VerifiedAccount } from '../auth.js'
+import {
+    adminTelemetry,
+    type AdminPlayerSnapshot,
+    type AdminRoomController,
+    type AdminRoomSnapshot,
+} from '../adminMetrics.js'
 import weaponsConfig from '../../../../packages/shared/weapons.json' with { type: 'json' }
 import {
     DASH_RECHARGE_MS,
@@ -81,6 +87,8 @@ const MATCH_DURATION_SECONDS = 300
 const KILLS_TO_WIN_FFA = 20
 const GOLDEN_TIME_THRESHOLD_SECONDS = 60
 const MAX_MATCH_PARTICIPANTS = 20
+export const RECONNECTION_GRACE_SECONDS = 30
+export const MAX_SPECTATORS_PER_ROOM = 8
 const BULLET_VIEW_HALF_W = 860
 const BULLET_VIEW_HALF_H = 720
 const EXPLOSION_INTEREST_RADIUS = 1100
@@ -116,7 +124,7 @@ export type ArenaRoomOptions = {
     roomName?: unknown
 }
 
-export class ArenaRoom extends Room {
+export class ArenaRoom extends Room implements AdminRoomController {
     maxClients = 4
     autoDispose = true
     state = new ArenaState()
@@ -124,6 +132,7 @@ export class ArenaRoom extends Room {
     patchRate = 50
     private arenaMap: ArenaMapConfig = getArenaMap('small')
     private matchId = ''
+    private createdAt = ''
     private startedAt = ''
     private starting = false
     private remainingSeconds = MATCH_DURATION_SECONDS
@@ -131,6 +140,7 @@ export class ArenaRoom extends Room {
     private participants = new Map<string, Participant>()
     private dashesByAccount = new Map<string, number>()
     private inputs = new Map<string, ArenaInput & { receivedAt: number }>()
+    private connectedAtBySession = new Map<string, string>()
     private bulletCreatedAt = new Map<string, number>()
     private nextBulletId = 0
     private nextPickupId = 0
@@ -142,6 +152,8 @@ export class ArenaRoom extends Room {
     private accounts = new Map<string, { accountId: string; expiresAt: number; timer: ReturnType<typeof setTimeout> }>()
     private refreshRequests = new Map<string, { pending: boolean; at: number }>()
     private humanClients = new Map<string, Client>()
+    private spectators = new Map<string, { accountId: string; name: string; client: Client }>()
+    private reconnectingSessions = new Set<string>()
     private practiceBotMeta = new Map<
         string,
         {
@@ -508,6 +520,24 @@ export class ArenaRoom extends Room {
         return KILLS_TO_WIN_FFA
     }
 
+    private activePlayerCount(): number {
+        let count = 0
+        for (const player of this.state.players.values()) {
+            if (!player.isBot) count += 1
+        }
+        return count
+    }
+
+    private sendAllCustomEmotesToClient(client: Client) {
+        for (const [sid, url] of this.customEmoteBySession) {
+            try {
+                client.send?.('custom_emote_asset', { sessionId: sid, dataUrl: url })
+            } catch {
+                // Isolated unit tests without attached transport.
+            }
+        }
+    }
+
     private syncMetadata() {
         const hostName = this.state.players.get(this.state.hostId)?.name ?? ''
         void this.setMetadata?.({
@@ -517,6 +547,8 @@ export class ArenaRoom extends Room {
             environment: this.state.environment,
             gameMode: this.state.gameMode,
             maxPlayers: this.state.maxPlayers,
+            playersCount: this.activePlayerCount(),
+            spectatorCount: this.spectators.size,
             isPrivate: this.state.isPrivate,
             phase: this.state.phase,
             hostName,
@@ -543,11 +575,20 @@ export class ArenaRoom extends Room {
     }
 
     onDispose() {
-        releaseRoomCode(this.roomId)
         for (const account of this.accounts.values()) clearTimeout(account.timer)
+        if (this.roomId) {
+            adminTelemetry.unregisterRoom(this.roomId)
+            releaseRoomCode(this.roomId)
+            if (this.createdAt) {
+                adminTelemetry.logEvent('info', 'room', `Sala ${this.roomId} cerrada.`)
+            }
+        }
         this.accounts.clear()
         this.refreshRequests.clear()
         this.humanClients.clear()
+        this.spectators.clear()
+        this.reconnectingSessions.clear()
+        this.connectedAtBySession.clear()
         this.practiceBotMeta.clear()
         this.practicePowerUpPads.clear()
         this.lastPracticeActionAt.clear()
@@ -555,6 +596,13 @@ export class ArenaRoom extends Room {
     }
 
     async onCreate(options?: ArenaRoomOptions) {
+        const maintenance = adminTelemetry.getMaintenance()
+        if (maintenance.enabled) {
+            throw new ServerError(
+                503,
+                maintenance.message || 'Servidor en mantenimiento. No se pueden crear nuevas salas en este momento.',
+            )
+        }
         if (activeRoomCount() >= MAX_ACTIVE_ROOMS) {
             throw new ServerError(503, 'Se alcanzó el límite de salas activas. Inténtalo más tarde.')
         }
@@ -568,8 +616,9 @@ export class ArenaRoom extends Room {
         const code = allocateRoomCode()
 
         this.roomId = code
+        this.createdAt = new Date().toISOString()
         this.arenaMap = getArenaMap(mapSize, options?.environment)
-        this.maxClients = maxPlayers
+        this.maxClients = isPractice ? 1 : maxPlayers + MAX_SPECTATORS_PER_ROOM
 
         this.state.roomCode = code
         this.state.roomName = isPractice ? 'Campo de tiro' : sanitizeRoomName(options?.roomName, code)
@@ -586,6 +635,12 @@ export class ArenaRoom extends Room {
 
         await this.setPrivate?.(isPrivate)?.catch?.(() => {})
         this.syncMetadata()
+        adminTelemetry.registerRoom(code, this)
+        adminTelemetry.logEvent(
+            'info',
+            'room',
+            `Sala ${code} creada (${gameMode}, ${mapSize}, ${isPrivate ? 'privada' : 'pública'}).`,
+        )
 
         this.onMessage<unknown>('auth_refresh', async (client, message) => {
             const existing = this.accounts.get(client.sessionId)
@@ -614,6 +669,7 @@ export class ArenaRoom extends Room {
         })
 
         this.onMessage<unknown>('input', (client, message) => {
+            if (this.spectators.has(client.sessionId)) return
             const input = parseArenaInput(message)
             const player = this.state.players.get(client.sessionId)
             if (
@@ -627,6 +683,7 @@ export class ArenaRoom extends Room {
             }
 
             const now = performance.now()
+            adminTelemetry.recordInputMessage()
             this.inputs.set(client.sessionId, {
                 ...input,
                 receivedAt: now,
@@ -672,6 +729,7 @@ export class ArenaRoom extends Room {
         })
 
         this.onMessage('start', (client) => {
+            if (this.spectators.has(client.sessionId)) return
             if (
                 !this.isPracticeMode() &&
                 client.sessionId === this.state.hostId &&
@@ -684,6 +742,7 @@ export class ArenaRoom extends Room {
         })
 
         this.onMessage('rematch', (client) => {
+            if (this.spectators.has(client.sessionId)) return
             if (
                 this.isPracticeMode() ||
                 client.sessionId !== this.state.hostId ||
@@ -696,11 +755,28 @@ export class ArenaRoom extends Room {
         })
 
         this.onMessage<unknown>('practice_action', (client, message) => {
+            if (this.spectators.has(client.sessionId)) return
             this.handlePracticeAction(client, message)
         })
 
         this.onMessage<unknown>('emote', (client, message) => {
+            if (this.spectators.has(client.sessionId)) return
             this.handleEmote(client, message)
+        })
+
+        this.onMessage<unknown>('net_ping', (client, message) => {
+            if (
+                typeof message === 'object' &&
+                message !== null &&
+                'seq' in message &&
+                typeof (message as { seq?: unknown }).seq === 'number' &&
+                Number.isInteger((message as { seq: number }).seq)
+            ) {
+                client.send?.('net_pong', {
+                    seq: (message as { seq: number }).seq,
+                    serverTime: Date.now(),
+                })
+            }
         })
 
         // ESC is a personal menu: it never freezes a competitive round.
@@ -934,6 +1010,12 @@ export class ArenaRoom extends Room {
             now + Math.round(scaledSpawnIntervalMs(this.arenaMap.powerUpIntervalMs, playerCount) * 0.65)
         void this.unlock?.()?.catch?.(() => {})
         this.syncMetadata()
+        adminTelemetry.recordMatchStarted()
+        adminTelemetry.logEvent(
+            'info',
+            'room',
+            `Partida iniciada en ${this.state.roomCode} (${this.state.gameMode}, ${playerCount} jugadores).`,
+        )
 
         let index = 0
         for (const player of this.state.players.values()) {
@@ -1069,6 +1151,12 @@ export class ArenaRoom extends Room {
         )
         this.state.saveStatus = 'saving'
         this.syncMetadata()
+        adminTelemetry.recordMatchFinished()
+        adminTelemetry.logEvent(
+            'info',
+            'room',
+            `Partida finalizada en ${this.state.roomCode} (${reason}).`,
+        )
         const id = this.matchId
         void (this.resultStore ?? getResultStore()).finish(result, (status) => {
             if (this.matchId === id) this.state.saveStatus = status
@@ -1540,6 +1628,15 @@ export class ArenaRoom extends Room {
     }
 
     private simulate(deltaMs: number) {
+        const tickStart = performance.now()
+        try {
+            this.simulateStep(deltaMs)
+        } finally {
+            adminTelemetry.recordTickDuration(performance.now() - tickStart)
+        }
+    }
+
+    private simulateStep(deltaMs: number) {
         const wallNow = Date.now()
         for (const player of this.state.players.values()) {
             if (player.emote !== '' && wallNow >= player.emoteUntil) {
@@ -1960,21 +2057,25 @@ export class ArenaRoom extends Room {
 
     async onAuth(
         _client: Client,
-        options?: { accessToken?: unknown; skin?: unknown; weapon?: unknown },
+        options?: { accessToken?: unknown; skin?: unknown; weapon?: unknown; spectator?: unknown },
     ) {
         let account: VerifiedAccount
         try {
             account = await verifyArenaAccount(options?.accessToken)
+            adminTelemetry.recordAuthSuccess()
         } catch (error) {
+            adminTelemetry.recordAuthFailure()
+            adminTelemetry.logEvent('warn', 'auth', 'Autenticación rechazada al intentar entrar a la sala.')
             const message =
                 error instanceof Error &&
-                [
+                ([
                     'Inicia sesión antes de entrar a la arena.',
                     'La sesión no es válida. Vuelve a iniciar sesión.',
                     'La sesión venció. Vuelve a iniciar sesión.',
                     'No se pudo verificar tu perfil. Inténtalo de nuevo.',
                     'Elige un username válido en tu perfil antes de jugar.',
-                ].includes(error.message)
+                ].includes(error.message) ||
+                    error.message.startsWith('Tu cuenta está suspendida'))
                     ? error.message
                     : 'No se pudo verificar tu cuenta. Inténtalo de nuevo.'
             throw new ServerError(ErrorCode.AUTH_FAILED, message)
@@ -1997,22 +2098,53 @@ export class ArenaRoom extends Room {
             ? (rawWeapon as WeaponType)
             : 'rifle'
 
-        return { ...account, skin, teamColor, weapon }
+        const isSpectator = options?.spectator === true
+
+        return { ...account, skin, teamColor, weapon, isSpectator }
     }
 
     onJoin(
         client: Client,
         _options: unknown,
-        auth: VerifiedAccount & { skin: PlayerSkin; teamColor: TeamColor; weapon: WeaponType },
+        auth: VerifiedAccount & {
+            skin: PlayerSkin
+            teamColor: TeamColor
+            weapon: WeaponType
+            isSpectator?: boolean
+        },
     ) {
         if (this.state.phase === 'finished' || this.starting) {
             throw new ServerError(400, 'La partida ya terminó; espera la siguiente ronda.')
         }
-        if (this.accounts.size >= this.maxClients) {
-            throw new ServerError(400, 'La sala está llena.')
-        }
         if ([...this.accounts.values()].some((a) => a.accountId === auth.accountId)) {
             throw new ServerError(400, 'Esta cuenta ya ocupa una plaza.')
+        }
+
+        if (auth.isSpectator) {
+            if (this.isPracticeMode()) {
+                throw new ServerError(400, 'El Campo de tiro no admite espectadores.')
+            }
+            if (this.spectators.size >= MAX_SPECTATORS_PER_ROOM) {
+                throw new ServerError(400, 'Se alcanzó el límite de espectadores en esta sala.')
+            }
+            this.spectators.set(client.sessionId, {
+                accountId: auth.accountId,
+                name: auth.name,
+                client,
+            })
+            this.state.spectatorCount = this.spectators.size
+            client.view = new StateView()
+            if (this.state.phase === 'playing') {
+                this.addExistingBulletsToView(client)
+            }
+            this.sendAllCustomEmotesToClient(client)
+            this.trackAccount(client, auth)
+            this.syncMetadata()
+            return
+        }
+
+        if (this.activePlayerCount() >= this.state.maxPlayers) {
+            throw new ServerError(400, 'La sala está llena.')
         }
 
         const player = new Player()
@@ -2021,6 +2153,7 @@ export class ArenaRoom extends Room {
         player.skin = auth.skin
         player.startingWeapon = auth.weapon
         player.isBot = false
+        this.connectedAtBySession.set(client.sessionId, new Date().toISOString())
         this.registerCustomEmoteOnJoin(client, player, auth.customEmoteDataUrl)
 
         if (this.isPracticeMode()) {
@@ -2147,7 +2280,69 @@ export class ArenaRoom extends Room {
         this.syncMetadata()
     }
 
+    onDrop(client: Client, code?: number) {
+        if (
+            this.spectators.has(client.sessionId) ||
+            this.isPracticeMode() ||
+            this.state.phase === 'finished' ||
+            code === 4000 ||
+            code === 4001 ||
+            code === 4003 ||
+            code === 4004
+        ) {
+            return
+        }
+
+        const player = this.state.players.get(client.sessionId)
+        if (!player || player.isBot) return
+
+        player.isDisconnected = true
+        this.inputs.delete(client.sessionId)
+        this.reconnectingSessions.add(client.sessionId)
+        adminTelemetry.logEvent(
+            'warn',
+            'room',
+            `Jugador ${player.name} perdió conexión en ${this.state.roomCode || this.roomId} (reserva ${RECONNECTION_GRACE_SECONDS}s).`,
+        )
+
+        if (typeof this.allowReconnection === 'function') {
+            void this.allowReconnection(client, RECONNECTION_GRACE_SECONDS).catch(() => {})
+        }
+    }
+
+    onReconnect(client: Client) {
+        this.reconnectingSessions.delete(client.sessionId)
+        this.humanClients.set(client.sessionId, client)
+        const player = this.state.players.get(client.sessionId)
+        if (!player) return
+
+        player.isDisconnected = false
+        client.view = new StateView()
+        client.view.add(player)
+        if (this.state.phase === 'playing') {
+            this.addExistingBulletsToView(client)
+        }
+        this.sendAllCustomEmotesToClient(client)
+        adminTelemetry.logEvent(
+            'info',
+            'room',
+            `Jugador ${player.name} reconectado en ${this.state.roomCode || this.roomId}.`,
+        )
+    }
+
     onLeave(client: Client) {
+        this.reconnectingSessions.delete(client.sessionId)
+        if (this.spectators.has(client.sessionId)) {
+            const account = this.accounts.get(client.sessionId)
+            if (account) clearTimeout(account.timer)
+            this.accounts.delete(client.sessionId)
+            this.refreshRequests.delete(client.sessionId)
+            this.spectators.delete(client.sessionId)
+            this.state.spectatorCount = this.spectators.size
+            this.syncMetadata()
+            return
+        }
+
         this.snapshotPlayers()
         const participant = this.participants.get(client.sessionId)
         if (participant && this.state.phase === 'playing') participant.abandoned = true
@@ -2156,6 +2351,7 @@ export class ArenaRoom extends Room {
         this.accounts.delete(client.sessionId)
         this.refreshRequests.delete(client.sessionId)
         this.humanClients.delete(client.sessionId)
+        this.connectedAtBySession.delete(client.sessionId)
         this.customEmoteBySession.delete(client.sessionId)
         const leavingPlayer = this.state.players.get(client.sessionId)
         this.inputs.delete(client.sessionId)
@@ -2200,5 +2396,153 @@ export class ArenaRoom extends Room {
 
         if (this.state.players.size === 0) this.resetToWaiting()
         else this.syncMetadata()
+    }
+
+    getAdminSnapshot(): AdminRoomSnapshot {
+        const nowPerf = performance.now()
+        const nowWall = Date.now()
+        const players: AdminPlayerSnapshot[] = []
+        let bots = 0
+
+        for (const [sessionId, player] of this.state.players) {
+            if (player.isBot) {
+                bots += 1
+                continue
+            }
+            const account = this.accounts.get(sessionId)
+            const input = this.inputs.get(sessionId)
+            const lastInputAgoMs = input ? Math.max(0, Math.round(nowPerf - input.receivedAt)) : null
+            const tokenExpiresInSec = account ? Math.round((account.expiresAt - nowWall) / 1000) : null
+            players.push({
+                sessionId,
+                accountIdShort: account ? account.accountId.slice(0, 8) : '',
+                name: player.name,
+                skin: player.skin,
+                team: player.team,
+                teamColor: player.teamColor,
+                hp: Math.round(player.hp),
+                isDead: player.isDead,
+                kills: player.kills,
+                deaths: player.deaths,
+                weaponType: player.weaponType,
+                ammo: player.ammo,
+                maxAmmo: player.maxAmmo,
+                dashes: player.dashes,
+                isHost: this.state.hostId === sessionId,
+                connectedAt: this.connectedAtBySession.get(sessionId) ?? this.createdAt,
+                lastInputAgoMs,
+                tokenExpiresInSec,
+            })
+        }
+
+        const hostName =
+            this.state.players.get(this.state.hostId)?.name ?? players[0]?.name ?? ''
+
+        return {
+            roomId: this.roomId,
+            code: this.state.roomCode || this.roomId,
+            name: this.state.roomName || `Sala ${this.roomId}`,
+            gameMode: this.state.gameMode,
+            environment: this.state.environment,
+            mapSize: this.state.mapSize,
+            isPrivate: this.state.isPrivate,
+            phase: this.state.phase,
+            clients: players.length,
+            maxClients: this.state.maxPlayers,
+            spectators: this.spectators.size,
+            bots,
+            bullets: this.state.bullets.size,
+            pickups: this.state.pickups.size,
+            powerUps: this.state.powerUps.size,
+            timeRemaining: Math.round(this.state.timeRemaining),
+            killsToWin: this.state.killsToWin,
+            hostName,
+            isPaused: this.state.isPaused,
+            createdAt: this.createdAt,
+            startedAt: this.startedAt,
+            players,
+        }
+    }
+
+    adminAnnounce(message: string, durationMs = 6000): void {
+        const clean = message.trim().slice(0, 140)
+        if (!clean) return
+        const boundedDuration = Math.max(2000, Math.min(15000, durationMs))
+        this.setAnnouncement(clean, boundedDuration)
+    }
+
+    adminKickPlayer(sessionId: string, reason?: string): { ok: boolean; playerName?: string } {
+        const spectator = this.spectators.get(sessionId)
+        if (spectator) {
+            if (typeof spectator.client.leave === 'function') {
+                void spectator.client.leave(4003, reason?.trim() || 'Expulsado por administración')
+            } else {
+                this.onLeave(spectator.client)
+            }
+            return { ok: true, playerName: `${spectator.name} (Espectador)` }
+        }
+        const player = this.state.players.get(sessionId)
+        const targetClient =
+            this.clients?.find((c) => c.sessionId === sessionId) ?? this.humanClients.get(sessionId)
+        if (!targetClient && !player) {
+            return { ok: false }
+        }
+        const playerName = player?.name
+        if (targetClient && typeof targetClient.leave === 'function') {
+            void targetClient.leave(4003, reason?.trim() || 'Expulsado por administración')
+        } else {
+            this.onLeave({ sessionId } as Client)
+        }
+        return { ok: true, playerName }
+    }
+
+    adminKickByAccount(accountId?: string, username?: string, reason?: string): boolean {
+        const idLower = accountId?.trim().toLowerCase() || ''
+        const nameLower = username?.trim().toLowerCase() || ''
+        if (!idLower && !nameLower) return false
+
+        const matchedSessions = new Set<string>()
+        if (idLower) {
+            for (const [sid, acc] of this.accounts) {
+                if (acc.accountId.toLowerCase() === idLower) matchedSessions.add(sid)
+            }
+        }
+        if (nameLower) {
+            for (const [sid, player] of this.state.players) {
+                if (!player.isBot && player.name.toLowerCase() === nameLower) matchedSessions.add(sid)
+            }
+            for (const [sid, spec] of this.spectators) {
+                if (spec.name.toLowerCase() === nameLower) matchedSessions.add(sid)
+            }
+        }
+
+        let kicked = false
+        for (const sid of matchedSessions) {
+            if (this.adminKickPlayer(sid, reason).ok) kicked = true
+        }
+        return kicked
+    }
+
+    async adminCloseRoom(reason?: string): Promise<void> {
+        const closeText = reason?.trim() || 'Sala cerrada por administración.'
+        this.setAnnouncement(closeText, 4000)
+        const clientsToKick = new Map<string, Client>()
+        for (const c of this.clients ?? []) clientsToKick.set(c.sessionId, c)
+        for (const [sid, c] of this.humanClients) clientsToKick.set(sid, c)
+        for (const [sid, spec] of this.spectators) clientsToKick.set(sid, spec.client)
+        for (const client of clientsToKick.values()) {
+            if (typeof client.leave === 'function') {
+                void client.leave(4004, closeText)
+            }
+        }
+        if (typeof this.disconnect === 'function') {
+            try {
+                await this.disconnect()
+            } catch {
+                adminTelemetry.unregisterRoom(this.roomId)
+            }
+        } else {
+            adminTelemetry.unregisterRoom(this.roomId)
+        }
     }
 }

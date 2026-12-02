@@ -2543,3 +2543,71 @@
     grid-column: 1 / -1;
   }
 }
+
+.arena-reconnect-banner,
+.arena-packet-banner {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 35;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 6px 18px rgba(10, 6, 16, 0.45);
+}
+
+.arena-reconnect-banner {
+  background: rgba(120, 53, 15, 0.94);
+  border: 2px solid #fbbf24;
+  color: #fef3c7;
+}
+
+.arena-packet-banner {
+  background: rgba(127, 29, 29, 0.92);
+  border: 2px solid #f87171;
+  color: #fee2e2;
+}
+
+.arena-spectator-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(36, 25, 50, 0.9);
+  border: 2px solid #60a5fa;
+  color: #f5e2cb;
+  box-shadow: 0 8px 22px rgba(10, 6, 16, 0.55);
+  max-width: calc(100% - 20px);
+}
+
+.arena-spectator-status {
+  font-size: 0.84rem;
+  font-weight: 700;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.public-room-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.room-phase-tag.is-full {
+  background: #fde2d8;
+  color: #9a2f15;
+  border: 1px solid #c85a3f;
+}
